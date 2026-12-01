@@ -1,12 +1,12 @@
 {
-  "projectId": "gen-lang-client-0410307385",
-  "appId": "1:1061616566131:web:b6390defdd9d7653df0f06",
-  "apiKey": "AIzaSyBQW0XoSGSnwu-offOwUhspTZlehBNrWjA",
-  "authDomain": "gen-lang-client-0410307385.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-036efe44-7ef5-4a86-96d7-9c231dbc3d6a",
-  "storageBucket": "gen-lang-client-0410307385.firebasestorage.app",
-  "messagingSenderId": "1061616566131",
-  "measurementId": "",
-  "oAuthClientId": "1061616566131-1jlkogk6jaj3rg10q5f6nju4hviejv26.apps.googleusercontent.com",
+  "projectId": "codedesk-compiler",
+  "appId": "1:948294616795:web:d24c240642b20c8f6f6efe",
+  "apiKey": "AIzaSyBGTtw52ImFeTWVOhSWF9GqEvRF2uZVqAw",
+  "authDomain": "codedesk-compiler.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "codedesk-compiler.firebasestorage.app",
+  "messagingSenderId": "948294616795",
+  "measurementId": "G-JCTCJ1ZMG9",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }
