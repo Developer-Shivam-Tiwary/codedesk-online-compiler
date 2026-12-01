@@ -1,0 +1,8 @@
+{
+  "name": "CodeDesk Online Compiler",
+  "description": "Online Java and multi-language compiler with cloud hosting, folder organization, unlimited code file uploads, and shareable live execution links.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

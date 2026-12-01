@@ -1,0 +1,111 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono,
+  .cm-editor,
+  .cm-scroller {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+  }
+}
+
+/* JDoodle-faithful CodeMirror refinements */
+.cm-editor {
+  height: 100%;
+  outline: none !important;
+  font-size: 13.5px;
+}
+
+.cm-editor.cm-focused {
+  outline: none !important;
+}
+
+.cm-scroller {
+  overflow: auto;
+  line-height: 1.65;
+}
+
+.cm-gutters {
+  background-color: #ffffff !important;
+  border-right: none !important;
+  color: #64748b !important;
+  user-select: none;
+  padding-left: 4px;
+  padding-right: 4px;
+}
+
+.dark .cm-gutters {
+  background-color: #0f172a !important;
+  color: #64748b !important;
+}
+
+.cm-lineNumbers .cm-gutterElement {
+  min-width: 32px;
+  padding: 0 4px 0 8px !important;
+  font-variant-numeric: tabular-nums;
+  font-size: 12.5px;
+}
+
+.cm-foldGutter .cm-gutterElement {
+  padding: 0 4px 0 2px !important;
+  color: #94a3b8;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cm-activeLine {
+  background-color: #f4f6fa !important;
+}
+
+.dark .cm-activeLine {
+  background-color: #1e293b !important;
+}
+
+.cm-activeLineGutter {
+  background-color: #f4f6fa !important;
+  color: #334155 !important;
+}
+
+.dark .cm-activeLineGutter {
+  background-color: #1e293b !important;
+  color: #cbd5e1 !important;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}

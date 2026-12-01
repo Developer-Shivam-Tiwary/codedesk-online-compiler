@@ -1,0 +1,224 @@
+{
+  "entities": {
+    "Project": {
+      "title": "Project",
+      "description": "A hosted multi-language code compiler workspace with shareable execution link.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Public non-PII display label of the workspace creator.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "title": {
+          "type": "string",
+          "description": "Workspace title displayed in the IDE header.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "language": {
+          "type": "string",
+          "description": "Active compiler language runtime.",
+          "enum": ["java", "python", "javascript", "cpp", "c"]
+        },
+        "entryFileId": {
+          "type": "string",
+          "description": "Node ID of the default entry source file.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Whether guests with the share link can view files and execute code."
+        },
+        "fileCount": {
+          "type": "number",
+          "description": "Total number of files in the project."
+        },
+        "totalBytes": {
+          "type": "number",
+          "description": "Aggregate UTF-8 byte size of all project files."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was last modified."
+        }
+      },
+      "required": [
+        "ownerId",
+        "ownerName",
+        "title",
+        "language",
+        "entryFileId",
+        "isPublic",
+        "fileCount",
+        "totalBytes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceNode": {
+      "title": "WorkspaceNode",
+      "description": "A file or folder inside a hosted compiler workspace.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "Parent project document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the parent project owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Mirrors parent project visibility for secure list queries without get() lookups."
+        },
+        "parentId": {
+          "type": "string",
+          "description": "Parent folder node ID or 'root' for top-level entries.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Filename or folder name.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "type": {
+          "type": "string",
+          "description": "Node kind: file or folder.",
+          "enum": ["file", "folder"]
+        },
+        "inlineContent": {
+          "type": "string",
+          "description": "Source code content stored inline for files up to 250KB; empty for folders or chunked large files.",
+          "maxLength": 260000
+        },
+        "chunkCount": {
+          "type": "number",
+          "description": "Number of content chunks in the chunks subcollection (0 if inline or folder)."
+        },
+        "sizeBytes": {
+          "type": "number",
+          "description": "Exact UTF-8 byte length of the file content (0 for folders)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the node was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the node was last updated."
+        }
+      },
+      "required": [
+        "projectId",
+        "ownerId",
+        "isPublic",
+        "parentId",
+        "name",
+        "type",
+        "inlineContent",
+        "chunkCount",
+        "sizeBytes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FileChunk": {
+      "title": "FileChunk",
+      "description": "Ordered slice of a large uploaded source file enabling unlimited file sizes in Firestore.",
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "Parent project document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nodeId": {
+          "type": "string",
+          "description": "Parent file node document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Mirrors parent project visibility for secure list queries."
+        },
+        "index": {
+          "type": "number",
+          "description": "Zero-based sequential chunk index."
+        },
+        "content": {
+          "type": "string",
+          "description": "UTF-8 slice of file text (up to 450,000 characters per chunk).",
+          "maxLength": 500000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chunk was written."
+        }
+      },
+      "required": [
+        "projectId",
+        "nodeId",
+        "ownerId",
+        "isPublic",
+        "index",
+        "content",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Hosted online compiler workspaces owned by authenticated users and optionally shared publicly via direct link."
+    },
+    "/projects/{projectId}/nodes/{nodeId}": {
+      "schema": { "$ref": "#/entities/WorkspaceNode" },
+      "description": "Files and folders within a compiler workspace."
+    },
+    "/projects/{projectId}/nodes/{nodeId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/FileChunk" },
+      "description": "Sequential text chunks for large uploaded files exceeding inline document limits."
+    }
+  }
+}

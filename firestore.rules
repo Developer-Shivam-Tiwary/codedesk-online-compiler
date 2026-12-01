@@ -1,0 +1,258 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function getProject(projectId) {
+      return get(/databases/$(database)/documents/projects/$(projectId));
+    }
+
+    function isProjectOwner(projectId) {
+      return exists(/databases/$(database)/documents/projects/$(projectId))
+        && getProject(projectId).data.ownerId == request.auth.uid;
+    }
+
+    function isProjectPublic(projectId) {
+      return exists(/databases/$(database)/documents/projects/$(projectId))
+        && getProject(projectId).data.isPublic == true;
+    }
+
+    function isNodeInOwnedProject(projectId, nodeId) {
+      return isProjectOwner(projectId)
+        && exists(/databases/$(database)/documents/projects/$(projectId)/nodes/$(nodeId))
+        && get(/databases/$(database)/documents/projects/$(projectId)/nodes/$(nodeId)).data.ownerId == request.auth.uid;
+    }
+
+    // Validation Blueprints (Anti-Update-Gap)
+    function isValidLanguage(lang) {
+      return lang is string && lang.size() <= 20 && lang in ['java', 'python', 'javascript', 'cpp', 'c'];
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ownerName', 'title', 'language', 'entryFileId',
+          'isPublic', 'fileCount', 'totalBytes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'ownerName', 'title', 'language', 'entryFileId',
+          'isPublic', 'fileCount', 'totalBytes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 100
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && isValidLanguage(data.language)
+        && isValidId(data.entryFileId)
+        && data.isPublic is bool
+        && data.fileCount is number && data.fileCount >= 0 && data.fileCount <= 10000
+        && data.totalBytes is number && data.totalBytes >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNode(data, projectId) {
+      return data.keys().hasAll([
+          'projectId', 'ownerId', 'isPublic', 'parentId', 'name',
+          'type', 'inlineContent', 'chunkCount', 'sizeBytes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'projectId', 'ownerId', 'isPublic', 'parentId', 'name',
+          'type', 'inlineContent', 'chunkCount', 'sizeBytes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.isPublic is bool
+        && isValidId(data.parentId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.type is string && data.type.size() <= 10 && data.type in ['file', 'folder']
+        && data.inlineContent is string && data.inlineContent.size() <= 260000
+        && data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 5000
+        && data.sizeBytes is number && data.sizeBytes >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChunk(data, projectId, nodeId) {
+      return data.keys().hasAll([
+          'projectId', 'nodeId', 'ownerId', 'isPublic', 'index', 'content', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'projectId', 'nodeId', 'ownerId', 'isPublic', 'index', 'content', 'createdAt'
+        ])
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && isValidId(data.nodeId)
+        && data.nodeId == nodeId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.isPublic is bool
+        && data.index is number && data.index >= 0 && data.index < 5000
+        && data.content is string && data.content.size() <= 500000
+        && data.createdAt is timestamp;
+    }
+
+    // Collection: /projects/{projectId}
+    match /projects/{projectId} {
+      // Single-doc get allowed for public shared links OR owner
+      allow get: if isValidId(projectId)
+        && (existing().isPublic == true || (isSignedIn() && existing().ownerId == request.auth.uid));
+
+      // List strictly scoped to authenticated owner (prevents scraping)
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update workspace metadata or stats
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'language', 'entryFileId', 'fileCount', 'totalBytes', 'updatedAt'])
+          ||
+          // Action: Toggle public sharing visibility
+          incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'updatedAt'])
+          ||
+          // Action: Rename workspace
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt'])
+          ||
+          // Action: Full owner sync update
+          incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'title', 'language', 'entryFileId', 'isPublic', 'fileCount', 'totalBytes', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid;
+
+      // Subcollection: /projects/{projectId}/nodes/{nodeId}
+      match /nodes/{nodeId} {
+        allow get: if isValidId(projectId)
+          && isValidId(nodeId)
+          && ((existing().isPublic == true && isProjectPublic(projectId))
+              || (isSignedIn() && existing().ownerId == request.auth.uid));
+
+        // Zero-cost secure list query (no get() in allow list)
+        allow list: if existing().isPublic == true || (isSignedIn() && existing().ownerId == request.auth.uid);
+
+        allow create: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(nodeId)
+          && isValidNode(incoming(), projectId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && incoming().isPublic == getProject(projectId).data.isPublic;
+
+        allow update: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(nodeId)
+          && isValidNode(incoming(), projectId)
+          && existing().ownerId == request.auth.uid
+          && incoming().projectId == existing().projectId
+          && incoming().ownerId == existing().ownerId
+          && incoming().type == existing().type
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && (
+            // Action: Edit file content & chunk metadata
+            incoming().diff(existing()).affectedKeys().hasOnly(['inlineContent', 'chunkCount', 'sizeBytes', 'updatedAt'])
+            ||
+            // Action: Rename or move node to another folder
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'parentId', 'updatedAt'])
+            ||
+            // Action: Sync visibility with parent project
+            incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'updatedAt'])
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(projectId)
+          && isValidId(nodeId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+
+        // Subcollection: /projects/{projectId}/nodes/{nodeId}/chunks/{chunkId}
+        match /chunks/{chunkId} {
+          allow get: if isValidId(projectId)
+            && isValidId(nodeId)
+            && isValidId(chunkId)
+            && ((existing().isPublic == true && isProjectPublic(projectId))
+                || (isSignedIn() && existing().ownerId == request.auth.uid));
+
+          // Zero-cost secure list query (no get() in allow list)
+          allow list: if existing().isPublic == true || (isSignedIn() && existing().ownerId == request.auth.uid);
+
+          allow create: if isVerifiedUser()
+            && isValidId(projectId)
+            && isValidId(nodeId)
+            && isValidId(chunkId)
+            && isValidChunk(incoming(), projectId, nodeId)
+            && incoming().createdAt == request.time
+            && isNodeInOwnedProject(projectId, nodeId)
+            && incoming().isPublic == getProject(projectId).data.isPublic;
+
+          allow update: if isVerifiedUser()
+            && isValidId(projectId)
+            && isValidId(nodeId)
+            && isValidId(chunkId)
+            && isValidChunk(incoming(), projectId, nodeId)
+            && existing().ownerId == request.auth.uid
+            && incoming().projectId == existing().projectId
+            && incoming().nodeId == existing().nodeId
+            && incoming().ownerId == existing().ownerId
+            && incoming().index == existing().index
+            && incoming().createdAt == existing().createdAt
+            && isNodeInOwnedProject(projectId, nodeId)
+            && (
+              // Action: Update chunk content
+              incoming().diff(existing()).affectedKeys().hasOnly(['content'])
+              ||
+              // Action: Sync visibility with parent project
+              incoming().diff(existing()).affectedKeys().hasOnly(['isPublic'])
+            );
+
+          allow delete: if isVerifiedUser()
+            && isValidId(projectId)
+            && isValidId(nodeId)
+            && isValidId(chunkId)
+            && existing().ownerId == request.auth.uid
+            && isProjectOwner(projectId);
+        }
+      }
+    }
+  }
+}
