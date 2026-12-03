@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Code2,
   Copy,
+  CornerDownLeft,
   Download,
   Eraser,
   FileCode2,
@@ -25,6 +26,7 @@ import {
   Save,
   Settings,
   Share2,
+  Square,
   Terminal,
   Upload,
   X,
@@ -204,6 +206,18 @@ export default function App() {
   // Execution state
   const [stdinValue, setStdinValue] = useState('');
   const [cliArgsInput, setCliArgsInput] = useState('');
+  const [interactiveMode, setInteractiveMode] = useState(true);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [terminalEntries, setTerminalEntries] = useState<
+    Array<{ kind: 'stdout' | 'stderr' | 'stdin' | 'compiler'; text: string }>
+  >([]);
+  const [liveInput, setLiveInput] = useState('');
+  const [interactiveExitInfo, setInteractiveExitInfo] = useState<{
+    exitCode: number;
+    executionTimeMs: number;
+    runtimeLabel: string;
+  } | null>(null);
+  const [interactiveFallbackNotice, setInteractiveFallbackNotice] = useState<string | null>(null);
   const [isExecuting, setIsExecuting] = useState(false);
   const [executionResult, setExecutionResult] = useState<ExecutionResponse | null>(null);
   const [execError, setExecError] = useState<string | null>(null);
@@ -242,6 +256,10 @@ export default function App() {
   const workspaceContainerRef = useRef<HTMLDivElement | null>(null);
   const isDraggingSplitRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const liveInputRef = useRef<HTMLInputElement | null>(null);
+  const outputScrollRef = useRef<HTMLDivElement | null>(null);
 
   const showToast = useCallback((text: string, kind: 'info' | 'success' | 'error' = 'info') => {
     setToast({ text, kind });
@@ -1067,10 +1085,94 @@ export default function App() {
     }
   };
 
-  // Execute or Check Syntax live via /api/execute
+  // Auto-scroll live terminal output when new chunks arrive
+  useEffect(() => {
+    if (outputScrollRef.current) {
+      outputScrollRef.current.scrollTop = outputScrollRef.current.scrollHeight;
+    }
+  }, [terminalEntries, activeSessionId, interactiveExitInfo]);
+
+  // Clean up any active interactive session on unmount
+  useEffect(() => {
+    return () => {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+      if (activeSessionIdRef.current) {
+        fetch(`/api/interactive/${encodeURIComponent(activeSessionIdRef.current)}/stop`, {
+          method: 'POST',
+          keepalive: true,
+        }).catch(() => {});
+        activeSessionIdRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopInteractiveSession = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+    activeSessionIdRef.current = null;
+    setActiveSessionId(null);
+    setIsExecuting(false);
+    setStatusMessage('Stopped');
+    if (sid) {
+      try {
+        await fetch(`/api/interactive/${encodeURIComponent(sid)}/stop`, {
+          method: 'POST',
+        });
+      } catch {
+        // Ignore network errors while stopping
+      }
+    }
+  }, []);
+
+  const sendLiveInput = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    const textToSend = liveInput;
+    setLiveInput('');
+    setTerminalEntries((prev) => [...prev, { kind: 'stdin', text: `${textToSend}\n` }]);
+    try {
+      const response = await fetch(`/api/interactive/${encodeURIComponent(sid)}/input`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: `${textToSend}\n` }),
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        showToast(payload.error || 'Could not send input to program.', 'error');
+      }
+    } catch {
+      showToast('Failed to send input to running program.', 'error');
+    }
+    liveInputRef.current?.focus();
+  }, [liveInput, showToast]);
+
+  const sendLiveEof = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid) return;
+    setTerminalEntries((prev) => [...prev, { kind: 'stdin', text: '^D\n' }]);
+    try {
+      await fetch(`/api/interactive/${encodeURIComponent(sid)}/eof`, {
+        method: 'POST',
+      });
+    } catch {
+      // Ignore network errors while closing stdin
+    }
+  }, []);
+
+  // Execute (Live Interactive or Batch) or Check Syntax
   const handleRunCode = useCallback(
     async (checkOnly = false) => {
-      if (isExecuting) return;
+      if (isExecuting && !activeSessionIdRef.current) return;
+      if (activeSessionIdRef.current) {
+        await stopInteractiveSession();
+      }
+
       const allFileNodes = nodes.filter((n) => n.type === 'file');
       if (allFileNodes.length === 0) {
         showToast('Add a source file first to execute.', 'error');
@@ -1080,7 +1182,14 @@ export default function App() {
       setIsExecuting(true);
       setRightMainTab('io');
       setExecError(null);
+      setExecutionResult(null);
+      setTerminalEntries([]);
+      setInteractiveExitInfo(null);
+      setInteractiveFallbackNotice(null);
+      setLiveInput('');
       setStatusMessage(checkOnly ? 'Checking syntax...' : 'Executing...');
+
+      let startedInteractive = false;
 
       try {
         // Ensure all chunked files are loaded before compiling multi-file workspace
@@ -1108,6 +1217,107 @@ export default function App() {
           allFileNodes[0];
 
         const entryPath = buildNodeRelativePath(entryNode.id, nodes);
+        const parsedArgs = parseCliArgs(cliArgsInput);
+
+        // Live Interactive Mode (streams stdout/stderr and accepts live stdin typing)
+        if (!checkOnly && interactiveMode) {
+          const startRes = await fetch('/api/interactive/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              language,
+              files: preparedFiles,
+              entryFile: entryPath,
+              args: parsedArgs,
+            }),
+          });
+
+          const startPayload = await startRes.json();
+          if (!startRes.ok) {
+            setExecError(startPayload.error || 'Failed to start interactive session.');
+            setStatusMessage('Error');
+            return;
+          }
+
+          if (startPayload.supported) {
+            if (!startPayload.compiled) {
+              setExecutionResult({
+                success: false,
+                stdout: '',
+                stderr: startPayload.compilerOutput || '',
+                compilerOutput: startPayload.compilerOutput || '',
+                exitCode: startPayload.exitCode ?? 1,
+                executionTimeMs: startPayload.executionTimeMs ?? 0,
+                runtimeLabel: startPayload.runtimeLabel || LANGUAGES[language].runtime,
+              });
+              setStatusMessage('Compilation failed');
+              return;
+            }
+
+            if (startPayload.compilerOutput) {
+              setTerminalEntries([{ kind: 'compiler', text: startPayload.compilerOutput }]);
+            }
+
+            const sessionId: string = startPayload.sessionId;
+            startedInteractive = true;
+            activeSessionIdRef.current = sessionId;
+            setActiveSessionId(sessionId);
+            setStatusMessage('Running (Interactive)...');
+
+            const es = new EventSource(`/api/interactive/${encodeURIComponent(sessionId)}/stream`);
+            eventSourceRef.current = es;
+
+            es.onmessage = (event) => {
+              try {
+                const msg = JSON.parse(event.data);
+                const chunkText = typeof msg.text === 'string' ? msg.text : typeof msg.data === 'string' ? msg.data : null;
+                if (msg.type === 'stdout' && chunkText !== null) {
+                  setTerminalEntries((prev) => [...prev, { kind: 'stdout', text: chunkText }]);
+                } else if (msg.type === 'stderr' && chunkText !== null) {
+                  setTerminalEntries((prev) => [...prev, { kind: 'stderr', text: chunkText }]);
+                } else if (msg.type === 'exit') {
+                  es.close();
+                  if (eventSourceRef.current === es) {
+                    eventSourceRef.current = null;
+                  }
+                  if (activeSessionIdRef.current === sessionId) {
+                    activeSessionIdRef.current = null;
+                    setActiveSessionId(null);
+                  }
+                  setIsExecuting(false);
+                  const exitCode = typeof msg.exitCode === 'number' ? msg.exitCode : 0;
+                  setInteractiveExitInfo({
+                    exitCode,
+                    executionTimeMs: typeof msg.executionTimeMs === 'number' ? msg.executionTimeMs : 0,
+                    runtimeLabel:
+                      msg.runtimeLabel || startPayload.runtimeLabel || LANGUAGES[language].runtime,
+                  });
+                  setStatusMessage(exitCode === 0 ? 'Ready' : 'Exited with error');
+                }
+              } catch {
+                // Ignore malformed SSE event
+              }
+            };
+
+            es.onerror = () => {
+              if (es.readyState === EventSource.CLOSED && activeSessionIdRef.current === sessionId) {
+                eventSourceRef.current = null;
+                activeSessionIdRef.current = null;
+                setActiveSessionId(null);
+                setIsExecuting(false);
+                setStatusMessage('Ready');
+              }
+            };
+
+            window.setTimeout(() => liveInputRef.current?.focus(), 60);
+            return;
+          }
+          // Local interactive runtime unavailable (e.g. OpenJDK not installed in preview container)
+          setInteractiveFallbackNotice(
+            startPayload.reason ||
+              'Interactive terminal is unavailable for this runtime on this server; using Standard Input (Stdin) mode.'
+          );
+        }
 
         const response = await fetch('/api/execute', {
           method: 'POST',
@@ -1117,7 +1327,7 @@ export default function App() {
             files: preparedFiles,
             entryFile: entryPath,
             stdin: stdinValue,
-            args: parseCliArgs(cliArgsInput),
+            args: parsedArgs,
             checkOnly,
           }),
         });
@@ -1138,17 +1348,21 @@ export default function App() {
         setExecutionResult(null);
         setStatusMessage('Error');
       } finally {
-        setIsExecuting(false);
+        if (!startedInteractive) {
+          setIsExecuting(false);
+        }
       }
     },
     [
       isExecuting,
+      stopInteractiveSession,
       nodes,
       hostedProject,
       user,
       activeFile,
       language,
       entryFileId,
+      interactiveMode,
       stdinValue,
       cliArgsInput,
       showToast,
@@ -1207,14 +1421,19 @@ export default function App() {
   };
 
   const handleCopyOutput = async () => {
-    if (!executionResult) return;
-    const combined = [
-      executionResult.compilerOutput,
-      executionResult.stdout,
-      executionResult.stderr,
-    ]
-      .filter(Boolean)
-      .join('\n');
+    let combined = '';
+    if (terminalEntries.length > 0) {
+      combined = terminalEntries.map((entry) => entry.text).join('');
+    } else if (executionResult) {
+      combined = [
+        executionResult.compilerOutput,
+        executionResult.stdout,
+        executionResult.stderr,
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
+    if (!combined) return;
     try {
       await navigator.clipboard.writeText(combined);
       setCopiedOutput(true);
@@ -1839,6 +2058,36 @@ export default function App() {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      role="switch"
+                      aria-checked={interactiveMode}
+                      onClick={() => setInteractiveMode((v) => !v)}
+                      title={
+                        interactiveMode
+                          ? 'Interactive Terminal ON — type live input inside OUTPUT'
+                          : 'Interactive Terminal OFF — uses pre-filled Stdin box'
+                      }
+                      className={`h-7 px-2 text-xs font-medium border rounded inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                        interactiveMode
+                          ? 'bg-teal-50/80 dark:bg-teal-950/40 border-teal-300 dark:border-teal-800 text-teal-800 dark:text-teal-300'
+                          : 'bg-white dark:bg-slate-800 border-[#d8dce3] dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`w-6 h-3.5 rounded-full relative transition-colors inline-flex items-center shrink-0 ${
+                          interactiveMode ? 'bg-[#0d9488]' : 'bg-slate-300 dark:bg-slate-600'
+                        }`}
+                      >
+                        <span
+                          className={`w-2.5 h-2.5 rounded-full bg-white shadow-xs transition-transform ${
+                            interactiveMode ? 'translate-x-3' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </span>
+                      Interactive
+                    </button>
+
+                    <button
+                      type="button"
                       disabled={isExecuting}
                       onClick={() => handleRunCode(true)}
                       title="Check syntax / compile without running"
@@ -1848,20 +2097,32 @@ export default function App() {
                       Check
                     </button>
 
-                    <button
-                      type="button"
-                      disabled={isExecuting}
-                      onClick={() => handleRunCode(false)}
-                      title="Compile & Execute (Ctrl+Enter)"
-                      className="h-7 px-3.5 text-xs font-semibold text-white bg-[#2563eb] hover:bg-[#1d4ed8] rounded inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
-                    >
-                      {isExecuting ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Play className="w-3.5 h-3.5 fill-current" />
-                      )}
-                      {isExecuting ? 'Running...' : 'Execute'}
-                    </button>
+                    {activeSessionId ? (
+                      <button
+                        type="button"
+                        onClick={stopInteractiveSession}
+                        title="Stop running program"
+                        className="h-7 px-3.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Square className="w-3 h-3 fill-current" />
+                        Stop
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isExecuting}
+                        onClick={() => handleRunCode(false)}
+                        title="Compile & Execute (Ctrl+Enter)"
+                        className="h-7 px-3.5 text-xs font-semibold text-white bg-[#2563eb] hover:bg-[#1d4ed8] rounded inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+                      >
+                        {isExecuting ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                        )}
+                        {isExecuting ? 'Running...' : 'Execute'}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1919,21 +2180,62 @@ export default function App() {
                       {optionsExpanded && (
                         <div className="p-2.5 bg-white dark:bg-slate-950 border-t border-[#dfe3ec] dark:border-slate-800">
                           {optionsSubTab === 'stdin' ? (
-                            <div className="space-y-2">
-                              <input
-                                type="text"
-                                value={cliArgsInput}
-                                onChange={(e) => setCliArgsInput(e.target.value)}
-                                placeholder="Command line arguments (optional, space-separated)"
-                                className="w-full px-2.5 py-1.5 text-xs font-mono bg-[#f8f9fb] dark:bg-slate-900 border border-[#dfe3ec] dark:border-slate-800 rounded text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-blue-500"
-                              />
-                              <textarea
-                                rows={3}
-                                value={stdinValue}
-                                onChange={(e) => setStdinValue(e.target.value)}
-                                placeholder="Standard Input (Stdin) — enter program input lines here..."
-                                className="w-full px-2.5 py-1.5 text-xs font-mono bg-[#f8f9fb] dark:bg-slate-900 border border-[#dfe3ec] dark:border-slate-800 rounded text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-blue-500 resize-y"
-                              />
+                            <div className="space-y-2.5">
+                              <div>
+                                <div className="flex items-center justify-between gap-2 mb-1">
+                                  <label
+                                    htmlFor="stdin-textarea"
+                                    className="text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                                  >
+                                    Standard Input (Stdin)
+                                  </label>
+                                  {interactiveMode && (
+                                    <span className="text-[11px] text-teal-700 dark:text-teal-400">
+                                      Interactive ON — type live in OUTPUT below
+                                    </span>
+                                  )}
+                                </div>
+                                <textarea
+                                  id="stdin-textarea"
+                                  rows={3}
+                                  value={stdinValue}
+                                  onChange={(e) => setStdinValue(e.target.value)}
+                                  placeholder={
+                                    interactiveMode
+                                      ? 'Interactive mode is ON — click Execute and type input directly in the OUTPUT box below (or turn Interactive OFF to use pre-filled Stdin)...'
+                                      : 'Enter program input lines here (one per Scanner/input call)...'
+                                  }
+                                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-[#f8f9fb] dark:bg-slate-900 border border-[#dfe3ec] dark:border-slate-800 rounded text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-blue-500 resize-y"
+                                />
+                                {interactiveMode && stdinValue.trim().length > 0 && (
+                                  <div className="mt-1 flex items-center justify-between text-[11px] text-amber-700 dark:text-amber-400">
+                                    <span>Turn Interactive OFF to pass pre-filled Stdin automatically.</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setInteractiveMode(false)}
+                                      className="underline font-medium hover:text-amber-900 dark:hover:text-amber-300 cursor-pointer"
+                                    >
+                                      Switch to Stdin mode
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                              <div>
+                                <label
+                                  htmlFor="cli-args-input"
+                                  className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1"
+                                >
+                                  Command Line Arguments (optional)
+                                </label>
+                                <input
+                                  id="cli-args-input"
+                                  type="text"
+                                  value={cliArgsInput}
+                                  onChange={(e) => setCliArgsInput(e.target.value)}
+                                  placeholder="Space-separated args passed to main(String[] args) / sys.argv"
+                                  className="w-full px-2.5 py-1.5 text-xs font-mono bg-[#f8f9fb] dark:bg-slate-900 border border-[#dfe3ec] dark:border-slate-800 rounded text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-blue-500"
+                                />
+                              </div>
                             </div>
                           ) : (
                             <div className="space-y-1.5 max-h-36 overflow-y-auto">
@@ -1990,7 +2292,23 @@ export default function App() {
                           <span className="h-full inline-flex items-center text-[11px] font-semibold tracking-wider text-slate-900 dark:text-white border-b-2 border-[#0d9488]">
                             OUTPUT
                           </span>
-                          {executionResult && (
+                          {activeSessionId ? (
+                            <span className="text-[11px] font-medium text-teal-700 dark:text-teal-400">
+                              Interactive · Waiting for input
+                            </span>
+                          ) : interactiveExitInfo ? (
+                            <span
+                              className={`text-[11px] tabular-nums font-medium ${
+                                interactiveExitInfo.exitCode === 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {interactiveExitInfo.exitCode === 0
+                                ? `Success · ${(interactiveExitInfo.executionTimeMs / 1000).toFixed(2)}s`
+                                : `Exit ${interactiveExitInfo.exitCode} · ${(interactiveExitInfo.executionTimeMs / 1000).toFixed(2)}s`}
+                            </span>
+                          ) : executionResult ? (
                             <span
                               className={`text-[11px] tabular-nums font-medium ${
                                 executionResult.success
@@ -2002,11 +2320,11 @@ export default function App() {
                                 ? `Success · ${(executionResult.executionTimeMs / 1000).toFixed(2)}s`
                                 : `Exit ${executionResult.exitCode} · ${(executionResult.executionTimeMs / 1000).toFixed(2)}s`}
                             </span>
-                          )}
+                          ) : null}
                         </div>
 
                         <div className="flex items-center gap-1">
-                          {executionResult && (
+                          {(executionResult || terminalEntries.length > 0) && (
                             <button
                               type="button"
                               onClick={handleCopyOutput}
@@ -2020,12 +2338,19 @@ export default function App() {
                               )}
                             </button>
                           )}
-                          {(executionResult || execError) && (
+                          {(executionResult ||
+                            execError ||
+                            terminalEntries.length > 0 ||
+                            interactiveExitInfo ||
+                            interactiveFallbackNotice) && (
                             <button
                               type="button"
                               onClick={() => {
                                 setExecutionResult(null);
                                 setExecError(null);
+                                setTerminalEntries([]);
+                                setInteractiveExitInfo(null);
+                                setInteractiveFallbackNotice(null);
                               }}
                               title="Clear output"
                               className="p-1 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 rounded cursor-pointer"
@@ -2036,8 +2361,18 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div className="flex-1 overflow-auto p-3.5 font-mono text-[13px] leading-relaxed bg-white dark:bg-slate-950">
-                        {isExecuting ? (
+                      <div
+                        ref={outputScrollRef}
+                        onClick={() => {
+                          if (activeSessionId && !window.getSelection()?.toString()) {
+                            liveInputRef.current?.focus();
+                          }
+                        }}
+                        className={`flex-1 overflow-auto p-3.5 font-mono text-[13px] leading-relaxed bg-white dark:bg-slate-950 ${
+                          activeSessionId ? 'cursor-text' : ''
+                        }`}
+                      >
+                        {isExecuting && !activeSessionId ? (
                           <div className="flex items-center gap-2 text-slate-500 text-xs">
                             <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
                             Compiling and executing with {LANGUAGES[language].runtime}...
@@ -2046,8 +2381,90 @@ export default function App() {
                           <pre className="whitespace-pre-wrap break-words text-red-600 dark:text-red-400">
                             {execError}
                           </pre>
+                        ) : terminalEntries.length > 0 || activeSessionId || interactiveExitInfo ? (
+                          <div className="space-y-3">
+                            {terminalEntries
+                              .filter((entry) => entry.kind === 'compiler')
+                              .map((entry, idx) => (
+                                <div key={`compiler-${idx}`}>
+                                  <div className="text-[11px] font-sans font-semibold text-amber-700 dark:text-amber-400 mb-1">
+                                    Compiler Warnings
+                                  </div>
+                                  <pre className="whitespace-pre-wrap break-words text-amber-800 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 p-2.5 rounded border border-amber-200/70 dark:border-amber-900/50 text-xs">
+                                    {entry.text}
+                                  </pre>
+                                </div>
+                              ))}
+
+                            {terminalEntries.some((entry) => entry.kind !== 'compiler') ||
+                            activeSessionId ? (
+                              <pre className="whitespace-pre-wrap break-words">
+                                {terminalEntries
+                                  .filter((entry) => entry.kind !== 'compiler')
+                                  .map((entry, idx) => (
+                                    <span
+                                      key={idx}
+                                      className={
+                                        entry.kind === 'stdin'
+                                          ? 'text-blue-600 dark:text-blue-400 font-semibold'
+                                          : entry.kind === 'stderr'
+                                            ? 'text-red-600 dark:text-red-400'
+                                            : 'text-slate-900 dark:text-slate-100'
+                                      }
+                                    >
+                                      {entry.text}
+                                    </span>
+                                  ))}
+                                {activeSessionId && (
+                                  <input
+                                    ref={liveInputRef}
+                                    type="text"
+                                    value={liveInput}
+                                    onChange={(e) => setLiveInput(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        sendLiveInput();
+                                      } else if (e.ctrlKey && e.key.toLowerCase() === 'd') {
+                                        e.preventDefault();
+                                        sendLiveEof();
+                                      }
+                                    }}
+                                    size={Math.max(liveInput.length + 2, 16)}
+                                    placeholder={
+                                      terminalEntries.some((entry) => entry.kind !== 'compiler')
+                                        ? ''
+                                        : 'Type input here and press Enter...'
+                                    }
+                                    aria-label="Interactive terminal input"
+                                    autoComplete="off"
+                                    spellCheck={false}
+                                    className="inline bg-transparent font-mono text-[13px] text-blue-600 dark:text-blue-400 font-semibold caret-[#0d9488] outline-none placeholder:text-slate-400 placeholder:font-normal max-w-full align-baseline"
+                                  />
+                                )}
+                              </pre>
+                            ) : (
+                              <div className="text-xs text-slate-400 italic">
+                                Program finished with no output.
+                              </div>
+                            )}
+
+                            {interactiveExitInfo && (
+                              <div className="pt-2.5 mt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-400 tabular-nums font-sans">
+                                {interactiveExitInfo.runtimeLabel} · Exit code{' '}
+                                {interactiveExitInfo.exitCode} ·{' '}
+                                {(interactiveExitInfo.executionTimeMs / 1000).toFixed(2)}s
+                              </div>
+                            )}
+                          </div>
                         ) : executionResult ? (
                           <div className="space-y-3">
+                            {interactiveFallbackNotice && (
+                              <div className="font-sans text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/50 rounded px-2.5 py-1.5">
+                                {interactiveFallbackNotice}
+                              </div>
+                            )}
+
                             {executionResult.compilerOutput && (
                               <div>
                                 <div className="text-[11px] font-sans font-semibold text-amber-700 dark:text-amber-400 mb-1">
@@ -2088,10 +2505,40 @@ export default function App() {
                         ) : (
                           <div className="text-slate-400 dark:text-slate-500 text-xs flex items-center gap-2">
                             <Terminal className="w-3.5 h-3.5" />
-                            <span>Click Execute (Ctrl+Enter) to run code and see live output.</span>
+                            <span>
+                              {interactiveMode
+                                ? 'Click Execute (Ctrl+Enter) to run interactively and type live input directly in this terminal.'
+                                : 'Click Execute (Ctrl+Enter) to run code with pre-filled Stdin.'}
+                            </span>
                           </div>
                         )}
                       </div>
+
+                      {activeSessionId && (
+                        <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-[#f8f9fb] dark:bg-slate-900 border-t border-[#dfe3ec] dark:border-slate-800">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            Type directly in terminal · Enter to send · Ctrl+D for EOF
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={sendLiveEof}
+                              title="Send EOF (Ctrl+D) to close program input stream"
+                              className="h-6 px-2 text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-[#d8dce3] dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded transition-colors cursor-pointer"
+                            >
+                              EOF
+                            </button>
+                            <button
+                              type="button"
+                              onClick={sendLiveInput}
+                              className="h-6 px-2.5 text-[11px] font-semibold text-white bg-[#0d9488] hover:bg-[#0f766e] rounded inline-flex items-center gap-1 transition-colors cursor-pointer"
+                            >
+                              Send
+                              <CornerDownLeft className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 ) : (
