@@ -1,10 +1,11 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { spawn } from 'child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { fileURLToPath } from 'url';
 import {
   getStorageModeInfo,
@@ -237,9 +238,12 @@ async function executeJavaViaWandbox(
     };
   }
 
+  const mainMethodRegex = /public\s+static\s+void\s+main\s*\(/;
+  const requestedEntry = javaFiles.find((f) => f.path === entryFile);
   const entrySource =
-    javaFiles.find((f) => f.path === entryFile) ||
-    javaFiles.find((f) => /public\s+static\s+void\s+main\s*\(/.test(f.content)) ||
+    (requestedEntry && mainMethodRegex.test(requestedEntry.content) ? requestedEntry : null) ||
+    javaFiles.find((f) => mainMethodRegex.test(f.content)) ||
+    requestedEntry ||
     javaFiles[0];
 
   const entryPkg = detectJavaPackage(entrySource.content);
@@ -273,7 +277,7 @@ async function executeJavaViaWandbox(
   const argsLiteral = args.map((a) => `"${escapeJavaString(a)}"`).join(', ');
   const launcherCode = checkOnly
     ? `class prog {\n  public static void main(String[] args) {\n    Class<?> _check = ${entryClassFqcn}.class;\n    System.out.println("Syntax check passed: " + _check.getName());\n  }\n}\n`
-    : `class prog {\n  public static void main(String[] args) throws Exception {\n    ${entryClassFqcn}.main(new String[]{${argsLiteral}});\n  }\n}\n`;
+    : `class prog {\n  public static void main(String[] args) throws Throwable {\n    ${entryClassFqcn}.main(new String[]{${argsLiteral}});\n  }\n}\n`;
 
   const compilers = ['openjdk-jdk-22+36', 'openjdk-jdk-21+35'];
   let lastError = 'Unable to reach Java compiler service.';
@@ -546,6 +550,7 @@ async function executeLocally(
 }
 
 let localJavaAvailable: boolean | null = null;
+let stdbufAvailable: boolean | null = null;
 
 async function hasLocalJava(): Promise<boolean> {
   if (localJavaAvailable !== null) return localJavaAvailable;
@@ -556,6 +561,480 @@ async function hasLocalJava(): Promise<boolean> {
   });
   localJavaAvailable = check.exitCode === 0;
   return localJavaAvailable;
+}
+
+async function hasStdbuf(): Promise<boolean> {
+  if (stdbufAvailable !== null) return stdbufAvailable;
+  const check = await runProcess('stdbuf', ['--version'], {
+    cwd: os.tmpdir(),
+    stdin: '',
+    timeoutMs: 2000,
+  });
+  stdbufAvailable = check.exitCode === 0;
+  return stdbufAvailable;
+}
+
+interface InteractiveEvent {
+  type: 'stdout' | 'stderr' | 'exit';
+  text?: string;
+  exitCode?: number;
+  executionTimeMs?: number;
+  timedOut?: boolean;
+  runtimeLabel?: string;
+}
+
+interface InteractiveSession {
+  id: string;
+  child: ChildProcessWithoutNullStreams;
+  tmpDir: string;
+  runtimeLabel: string;
+  startedAt: number;
+  lastActivityAt: number;
+  outputBytes: number;
+  truncated: boolean;
+  exited: boolean;
+  buffer: InteractiveEvent[];
+  clients: Set<express.Response>;
+  idleTimer: NodeJS.Timeout;
+  hardTimer: NodeJS.Timeout;
+  cleanupTimer?: NodeJS.Timeout;
+}
+
+const interactiveSessions = new Map<string, InteractiveSession>();
+const MAX_INTERACTIVE_SESSIONS = 25;
+const INTERACTIVE_IDLE_MS = 90_000;
+const INTERACTIVE_MAX_LIFETIME_MS = 180_000;
+const SESSION_ID_REGEX = /^[a-f0-9]{32}$/;
+
+function broadcastSessionEvent(session: InteractiveSession, event: InteractiveEvent) {
+  session.buffer.push(event);
+  if (session.buffer.length > 500) {
+    session.buffer.shift();
+  }
+  const payload = `data: ${JSON.stringify(event)}\n\n`;
+  for (const res of session.clients) {
+    try {
+      res.write(payload);
+    } catch {
+      session.clients.delete(res);
+    }
+  }
+}
+
+function finalizeInteractiveSession(
+  session: InteractiveSession,
+  exitCode: number,
+  timedOut = false
+) {
+  if (session.exited) return;
+  session.exited = true;
+  clearTimeout(session.idleTimer);
+  clearTimeout(session.hardTimer);
+
+  broadcastSessionEvent(session, {
+    type: 'exit',
+    exitCode,
+    timedOut,
+    executionTimeMs: Date.now() - session.startedAt,
+    runtimeLabel: session.runtimeLabel,
+  });
+
+  for (const res of session.clients) {
+    try {
+      res.end();
+    } catch {
+      // Ignore closed response
+    }
+  }
+  session.clients.clear();
+
+  fsp.rm(session.tmpDir, { recursive: true, force: true }).catch(() => {});
+
+  // Keep exited session briefly so late SSE reconnects still see exit event, then evict
+  session.cleanupTimer = setTimeout(() => {
+    interactiveSessions.delete(session.id);
+  }, 15_000);
+}
+
+function killInteractiveSession(session: InteractiveSession, reason?: string, timedOut = false) {
+  if (session.exited) return;
+  if (reason) {
+    broadcastSessionEvent(session, { type: 'stderr', text: `\n${reason}\n` });
+  }
+  try {
+    session.child.kill('SIGKILL');
+  } catch {
+    // Ignore
+  }
+  finalizeInteractiveSession(session, timedOut ? 124 : 137, timedOut);
+}
+
+function resetInteractiveIdleTimer(session: InteractiveSession) {
+  clearTimeout(session.idleTimer);
+  session.lastActivityAt = Date.now();
+  session.idleTimer = setTimeout(() => {
+    killInteractiveSession(session, 'Session closed due to 90s of inactivity.', true);
+  }, INTERACTIVE_IDLE_MS);
+}
+
+function parseSanitizedExecuteRequest(body: ExecuteRequestBody):
+  | {
+      ok: true;
+      language: string;
+      files: ExecuteFileInput[];
+      entryFile: string;
+      stdin: string;
+      args: string[];
+      checkOnly: boolean;
+    }
+  | { ok: false; error: string } {
+  const language = typeof body.language === 'string' ? body.language.toLowerCase() : '';
+  if (!ALLOWED_LANGUAGES.has(language)) {
+    return { ok: false, error: 'Unsupported language selected.' };
+  }
+  if (!Array.isArray(body.files) || body.files.length === 0 || body.files.length > MAX_FILES) {
+    return { ok: false, error: `Provide between 1 and ${MAX_FILES} source files.` };
+  }
+  const sanitizedFiles: ExecuteFileInput[] = [];
+  for (const rawFile of body.files) {
+    if (
+      !rawFile ||
+      typeof rawFile !== 'object' ||
+      typeof (rawFile as { path?: unknown }).path !== 'string' ||
+      typeof (rawFile as { content?: unknown }).content !== 'string'
+    ) {
+      return { ok: false, error: 'Each file must contain valid path and string content.' };
+    }
+    const safePath = sanitizeRelativePath((rawFile as { path: string }).path);
+    if (!safePath) {
+      return { ok: false, error: `Invalid file path: ${(rawFile as { path: string }).path}` };
+    }
+    sanitizedFiles.push({
+      path: safePath,
+      content: (rawFile as { content: string }).content,
+    });
+  }
+
+  const rawEntry = typeof body.entryFile === 'string' ? sanitizeRelativePath(body.entryFile) : null;
+  const entryFile =
+    rawEntry && sanitizedFiles.some((f) => f.path === rawEntry)
+      ? rawEntry
+      : sanitizedFiles[0].path;
+
+  const stdin = typeof body.stdin === 'string' ? body.stdin : '';
+  const checkOnly = body.checkOnly === true;
+
+  const args: string[] = [];
+  if (Array.isArray(body.args)) {
+    for (const item of body.args.slice(0, MAX_ARGS)) {
+      if (typeof item === 'string' && item.length <= MAX_ARG_LEN) {
+        args.push(item);
+      }
+    }
+  }
+
+  return { ok: true, language, files: sanitizedFiles, entryFile, stdin, args, checkOnly };
+}
+
+async function startInteractiveProcess(
+  language: string,
+  files: ExecuteFileInput[],
+  entryFile: string,
+  args: string[]
+): Promise<
+  | { supported: false; reason: string }
+  | {
+      supported: true;
+      compiled: false;
+      compilerOutput: string;
+      exitCode: number;
+      executionTimeMs: number;
+      runtimeLabel: string;
+    }
+  | {
+      supported: true;
+      compiled: true;
+      sessionId: string;
+      runtimeLabel: string;
+      compilerOutput: string;
+    }
+> {
+  const startedAt = Date.now();
+
+  if (language === 'java' && !(await hasLocalJava())) {
+    return {
+      supported: false,
+      reason: 'Local OpenJDK is not installed on this server; falling back to standard stdin mode.',
+    };
+  }
+
+  if (interactiveSessions.size >= MAX_INTERACTIVE_SESSIONS) {
+    // Evict oldest exited or oldest active session to avoid blocking
+    const oldest = interactiveSessions.values().next().value;
+    if (oldest) {
+      killInteractiveSession(oldest, 'Session closed to free capacity.');
+      interactiveSessions.delete(oldest.id);
+    }
+  }
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'codedesk-tty-'));
+  let command = '';
+  let spawnArgs: string[] = [];
+  let runtimeLabel = language;
+  let compilerOutput = '';
+
+  try {
+    if (language === 'java') {
+      runtimeLabel = 'OpenJDK (Interactive)';
+      const javaFiles = files.filter((f) => f.path.toLowerCase().endsWith('.java'));
+      const nonJavaFiles = files.filter((f) => !f.path.toLowerCase().endsWith('.java'));
+      if (javaFiles.length === 0) {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        return {
+          supported: true,
+          compiled: false,
+          compilerOutput: 'No .java source files found in workspace.',
+          exitCode: 1,
+          executionTimeMs: Date.now() - startedAt,
+          runtimeLabel,
+        };
+      }
+
+      const mainMethodRegex = /public\s+static\s+void\s+main\s*\(/;
+      const requestedEntry = javaFiles.find((f) => f.path === entryFile);
+      const entrySource =
+        (requestedEntry && mainMethodRegex.test(requestedEntry.content) ? requestedEntry : null) ||
+        javaFiles.find((f) => mainMethodRegex.test(f.content)) ||
+        requestedEntry ||
+        javaFiles[0];
+
+      const entryPkg = detectJavaPackage(entrySource.content);
+      const entryClassSimple = detectJavaMainClassName(entrySource.content) || 'Main';
+      const compiledTargets: string[] = [];
+      const usedPaths = new Set<string>();
+
+      for (const jf of javaFiles) {
+        const pkg = detectJavaPackage(jf.content);
+        const pubType = detectJavaPublicTypeName(jf.content);
+        const baseName = pubType ? `${pubType}.java` : path.posix.basename(jf.path);
+        let relTarget = pkg ? `${pkg.replace(/\./g, '/')}/${baseName}` : baseName;
+        if (usedPaths.has(relTarget)) relTarget = jf.path;
+        usedPaths.add(relTarget);
+
+        const resolved = resolveInsideBase(tmpDir, relTarget);
+        if (!resolved) continue;
+        await fsp.mkdir(path.dirname(resolved), { recursive: true });
+        await fsp.writeFile(resolved, jf.content, 'utf8');
+        compiledTargets.push(relTarget);
+      }
+
+      for (const nf of nonJavaFiles) {
+        const resolved = resolveInsideBase(tmpDir, nf.path);
+        if (!resolved) continue;
+        await fsp.mkdir(path.dirname(resolved), { recursive: true });
+        await fsp.writeFile(resolved, nf.content, 'utf8');
+      }
+
+      // Unbuffered stdout/stderr wrapper so System.out.print("Enter your choice: ") streams immediately!
+      const runnerClassName = '_CodeDeskInteractiveRunner';
+      const runnerRelPath = entryPkg
+        ? `${entryPkg.replace(/\./g, '/')}/${runnerClassName}.java`
+        : `${runnerClassName}.java`;
+      const runnerFqcn = entryPkg ? `${entryPkg}.${runnerClassName}` : runnerClassName;
+      const runnerCode = `${entryPkg ? `package ${entryPkg};\n` : ''}import java.io.FileDescriptor;
+import java.io.FileOutputStream;
+import java.io.PrintStream;
+public class ${runnerClassName} {
+  public static void main(String[] args) throws Throwable {
+    System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.out), true, "UTF-8"));
+    System.setErr(new PrintStream(new FileOutputStream(FileDescriptor.err), true, "UTF-8"));
+    ${entryClassSimple}.main(args);
+  }
+}
+`;
+      const runnerResolved = resolveInsideBase(tmpDir, runnerRelPath);
+      if (runnerResolved) {
+        await fsp.mkdir(path.dirname(runnerResolved), { recursive: true });
+        await fsp.writeFile(runnerResolved, runnerCode, 'utf8');
+        compiledTargets.push(runnerRelPath);
+      }
+
+      const compileRes = await runProcess(
+        'javac',
+        ['-encoding', 'UTF-8', '-d', '.', ...compiledTargets],
+        { cwd: tmpDir, stdin: '', timeoutMs: 20_000 }
+      );
+      if (compileRes.exitCode !== 0) {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        return {
+          supported: true,
+          compiled: false,
+          compilerOutput: compileRes.stderr || compileRes.stdout || 'Compilation failed.',
+          exitCode: compileRes.exitCode,
+          executionTimeMs: Date.now() - startedAt,
+          runtimeLabel,
+        };
+      }
+      compilerOutput = compileRes.stderr || '';
+      command = 'java';
+      spawnArgs = ['-Xmx256m', '-cp', '.', runnerFqcn, ...args];
+    } else {
+      for (const file of files) {
+        const target = resolveInsideBase(tmpDir, file.path);
+        if (!target) {
+          await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+          return {
+            supported: true,
+            compiled: false,
+            compilerOutput: `Invalid file path: ${file.path}`,
+            exitCode: 1,
+            executionTimeMs: Date.now() - startedAt,
+            runtimeLabel,
+          };
+        }
+        await fsp.mkdir(path.dirname(target), { recursive: true });
+        await fsp.writeFile(target, file.content, 'utf8');
+      }
+
+      if (language === 'python') {
+        runtimeLabel = 'Python 3 (Interactive)';
+        command = 'python3';
+        spawnArgs = ['-u', entryFile, ...args];
+      } else if (language === 'javascript') {
+        runtimeLabel = 'Node.js (Interactive)';
+        const rlFixPath = path.join(tmpDir, '_codedesk_rl_fix.cjs');
+        await fsp.writeFile(
+          rlFixPath,
+          `const rl = require('readline');
+const origClose = rl.Interface.prototype.close;
+rl.Interface.prototype.close = function(...args) {
+  const res = origClose.apply(this, args);
+  if (this.input === process.stdin && typeof process.stdin.unref === 'function') {
+    process.stdin.unref();
+  }
+  return res;
+};
+`,
+          'utf8'
+        );
+        command = process.execPath;
+        spawnArgs = ['-r', rlFixPath, entryFile, ...args];
+      } else if (language === 'cpp' || language === 'c') {
+        const isCpp = language === 'cpp';
+        runtimeLabel = isCpp ? 'GCC C++17 (Interactive)' : 'GCC C11 (Interactive)';
+        const compiler = isCpp ? 'g++' : 'gcc';
+        const ext = isCpp ? ['.cpp', '.cc', '.cxx'] : ['.c'];
+        const sourceFiles = files
+          .filter((f) => ext.some((e) => f.path.toLowerCase().endsWith(e)))
+          .map((f) => f.path);
+        const targets = sourceFiles.length > 0 ? sourceFiles : [entryFile];
+        const binPath = path.join(tmpDir, 'program_bin');
+
+        const compileRes = await runProcess(
+          compiler,
+          [isCpp ? '-std=c++17' : '-std=c11', '-O2', '-I.', ...targets, '-o', binPath],
+          { cwd: tmpDir, stdin: '', timeoutMs: 20_000 }
+        );
+        if (compileRes.exitCode !== 0) {
+          await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+          return {
+            supported: true,
+            compiled: false,
+            compilerOutput: compileRes.stderr || compileRes.stdout || 'Compilation failed.',
+            exitCode: compileRes.exitCode,
+            executionTimeMs: Date.now() - startedAt,
+            runtimeLabel,
+          };
+        }
+        compilerOutput = compileRes.stderr || '';
+        if (await hasStdbuf()) {
+          command = 'stdbuf';
+          spawnArgs = ['-o0', '-e0', binPath, ...args];
+        } else {
+          command = binPath;
+          spawnArgs = args;
+        }
+      }
+    }
+
+    const child = spawn(command, spawnArgs, {
+      cwd: tmpDir,
+      shell: false,
+      env: {
+        PATH: '/usr/local/bin:/usr/bin:/bin',
+        HOME: tmpDir,
+        TMPDIR: tmpDir,
+        LANG: 'C.UTF-8',
+        PYTHONDONTWRITEBYTECODE: '1',
+        PYTHONUNBUFFERED: '1',
+      },
+    });
+
+    const sessionId = crypto.randomBytes(16).toString('hex');
+    const session: InteractiveSession = {
+      id: sessionId,
+      child,
+      tmpDir,
+      runtimeLabel,
+      startedAt,
+      lastActivityAt: Date.now(),
+      outputBytes: 0,
+      truncated: false,
+      exited: false,
+      buffer: [],
+      clients: new Set(),
+      idleTimer: setTimeout(() => {
+        killInteractiveSession(session, 'Session closed due to 90s of inactivity.', true);
+      }, INTERACTIVE_IDLE_MS),
+      hardTimer: setTimeout(() => {
+        killInteractiveSession(session, 'Session reached 3-minute maximum execution time.', true);
+      }, INTERACTIVE_MAX_LIFETIME_MS),
+    };
+
+    interactiveSessions.set(sessionId, session);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      resetInteractiveIdleTimer(session);
+      if (session.outputBytes + chunk.length <= MAX_OUTPUT_BYTES) {
+        session.outputBytes += chunk.length;
+        broadcastSessionEvent(session, { type: 'stdout', text: chunk.toString('utf8') });
+      } else if (!session.truncated) {
+        session.truncated = true;
+        broadcastSessionEvent(session, {
+          type: 'stderr',
+          text: '\n[Output truncated at 2 MB limit]\n',
+        });
+      }
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      resetInteractiveIdleTimer(session);
+      if (session.outputBytes + chunk.length <= MAX_OUTPUT_BYTES) {
+        session.outputBytes += chunk.length;
+        broadcastSessionEvent(session, { type: 'stderr', text: chunk.toString('utf8') });
+      }
+    });
+
+    child.on('error', (err) => {
+      broadcastSessionEvent(session, { type: 'stderr', text: `Execution error: ${err.message}\n` });
+      finalizeInteractiveSession(session, 1, false);
+    });
+
+    child.on('close', (code) => {
+      finalizeInteractiveSession(session, code ?? 0, false);
+    });
+
+    return {
+      supported: true,
+      compiled: true,
+      sessionId,
+      runtimeLabel,
+      compilerOutput,
+    };
+  } catch (err) {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 async function executeJavaLocally(
@@ -582,9 +1061,12 @@ async function executeJavaLocally(
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'codedesk-java-'));
   try {
+    const mainMethodRegex = /public\s+static\s+void\s+main\s*\(/;
+    const requestedEntry = javaFiles.find((f) => f.path === entryFile);
     const entrySource =
-      javaFiles.find((f) => f.path === entryFile) ||
-      javaFiles.find((f) => /public\s+static\s+void\s+main\s*\(/.test(f.content)) ||
+      (requestedEntry && mainMethodRegex.test(requestedEntry.content) ? requestedEntry : null) ||
+      javaFiles.find((f) => mainMethodRegex.test(f.content)) ||
+      requestedEntry ||
       javaFiles[0];
 
     const entryPkg = detectJavaPackage(entrySource.content);
@@ -1001,66 +1483,151 @@ async function startServer() {
     }
   });
 
+  app.post('/api/interactive/start', async (req, res) => {
+    try {
+      const parsed = parseSanitizedExecuteRequest((req.body ?? {}) as ExecuteRequestBody);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+      }
+      const started = await startInteractiveProcess(
+        parsed.language,
+        parsed.files,
+        parsed.entryFile,
+        parsed.args
+      );
+      res.json(started);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to start interactive execution.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/interactive/:sessionId/stream', (req, res) => {
+    const sessionId = req.params.sessionId;
+    if (!SESSION_ID_REGEX.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const session = interactiveSessions.get(sessionId);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found or expired.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    // Replay buffered events produced since spawn
+    for (const evt of session.buffer) {
+      res.write(`data: ${JSON.stringify(evt)}\n\n`);
+    }
+
+    if (session.exited) {
+      res.end();
+      return;
+    }
+
+    session.clients.add(res);
+    req.on('close', () => {
+      session.clients.delete(res);
+    });
+  });
+
+  app.post('/api/interactive/:sessionId/input', (req, res) => {
+    const sessionId = req.params.sessionId;
+    if (!SESSION_ID_REGEX.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const session = interactiveSessions.get(sessionId);
+    if (!session || session.exited) {
+      res.status(404).json({ error: 'Session is not running.' });
+      return;
+    }
+    const rawInput = (req.body as { input?: unknown } | undefined)?.input;
+    if (typeof rawInput !== 'string' || rawInput.length > 65_536) {
+      res.status(400).json({ error: 'Input must be a string up to 64 KB.' });
+      return;
+    }
+    try {
+      resetInteractiveIdleTimer(session);
+      session.child.stdin.write(rawInput);
+      res.json({ ok: true });
+    } catch {
+      res.status(409).json({ error: 'Process stdin is closed.' });
+    }
+  });
+
+  app.post('/api/interactive/:sessionId/eof', (req, res) => {
+    const sessionId = req.params.sessionId;
+    if (!SESSION_ID_REGEX.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const session = interactiveSessions.get(sessionId);
+    if (!session || session.exited) {
+      res.status(404).json({ error: 'Session is not running.' });
+      return;
+    }
+    try {
+      resetInteractiveIdleTimer(session);
+      session.child.stdin.end();
+      res.json({ ok: true });
+    } catch {
+      res.status(409).json({ error: 'Process stdin is already closed.' });
+    }
+  });
+
+  app.post('/api/interactive/:sessionId/stop', (req, res) => {
+    const sessionId = req.params.sessionId;
+    if (!SESSION_ID_REGEX.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid session ID.' });
+      return;
+    }
+    const session = interactiveSessions.get(sessionId);
+    if (session && !session.exited) {
+      killInteractiveSession(session, 'Process stopped by user.');
+    }
+    res.json({ ok: true });
+  });
+
   app.post('/api/execute', async (req, res) => {
     try {
-      const body = (req.body ?? {}) as ExecuteRequestBody;
-      const language = typeof body.language === 'string' ? body.language.toLowerCase() : '';
-      if (!ALLOWED_LANGUAGES.has(language)) {
-        res.status(400).json({ error: 'Unsupported language selected.' });
+      const parsed = parseSanitizedExecuteRequest((req.body ?? {}) as ExecuteRequestBody);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
         return;
-      }
-
-      if (!Array.isArray(body.files) || body.files.length === 0 || body.files.length > MAX_FILES) {
-        res.status(400).json({ error: `Provide between 1 and ${MAX_FILES} source files.` });
-        return;
-      }
-
-      const sanitizedFiles: ExecuteFileInput[] = [];
-      for (const rawFile of body.files) {
-        if (
-          !rawFile ||
-          typeof rawFile !== 'object' ||
-          typeof (rawFile as { path?: unknown }).path !== 'string' ||
-          typeof (rawFile as { content?: unknown }).content !== 'string'
-        ) {
-          res.status(400).json({ error: 'Each file must contain valid path and string content.' });
-          return;
-        }
-        const safePath = sanitizeRelativePath((rawFile as { path: string }).path);
-        if (!safePath) {
-          res.status(400).json({ error: `Invalid file path: ${(rawFile as { path: string }).path}` });
-          return;
-        }
-        sanitizedFiles.push({
-          path: safePath,
-          content: (rawFile as { content: string }).content,
-        });
-      }
-
-      const rawEntry = typeof body.entryFile === 'string' ? sanitizeRelativePath(body.entryFile) : null;
-      const entryFile =
-        rawEntry && sanitizedFiles.some((f) => f.path === rawEntry)
-          ? rawEntry
-          : sanitizedFiles[0].path;
-
-      const stdin = typeof body.stdin === 'string' ? body.stdin : '';
-      const checkOnly = body.checkOnly === true;
-
-      const args: string[] = [];
-      if (Array.isArray(body.args)) {
-        for (const item of body.args.slice(0, MAX_ARGS)) {
-          if (typeof item === 'string' && item.length <= MAX_ARG_LEN) {
-            args.push(item);
-          }
-        }
       }
 
       const result =
-        language === 'java'
+        parsed.language === 'java'
           ? (await hasLocalJava())
-            ? await executeJavaLocally(sanitizedFiles, entryFile, stdin, args, checkOnly)
-            : await executeJavaViaWandbox(sanitizedFiles, entryFile, stdin, args, checkOnly)
-          : await executeLocally(language, sanitizedFiles, entryFile, stdin, args, checkOnly);
+            ? await executeJavaLocally(
+                parsed.files,
+                parsed.entryFile,
+                parsed.stdin,
+                parsed.args,
+                parsed.checkOnly
+              )
+            : await executeJavaViaWandbox(
+                parsed.files,
+                parsed.entryFile,
+                parsed.stdin,
+                parsed.args,
+                parsed.checkOnly
+              )
+          : await executeLocally(
+              parsed.language,
+              parsed.files,
+              parsed.entryFile,
+              parsed.stdin,
+              parsed.args,
+              parsed.checkOnly
+            );
 
       res.json(result);
     } catch (err) {
